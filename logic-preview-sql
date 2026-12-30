@@ -1,0 +1,39 @@
+-- Core Pre-Payroll Validation Logic (Read-Only Excerpt)
+-- Selected DuckDB SQL excerpt illustrating overlap detection, overtime
+-- deduplication, and effective-dated contract rate checks. Upstream ingestion,
+-- shift pairing, and calendar rules are maintained outside this repository.
+
+WITH effective_shifts AS (
+    SELECT
+        t.record_id,
+        t.employee_id,
+        t.work_date,
+        t.shift_start,
+        t.shift_end,
+        t.applied_rate_eur,
+        c.contract_rate_eur,
+        LAG(t.shift_end) OVER (
+            PARTITION BY t.employee_id, t.work_date
+            ORDER BY t.shift_start, t.record_id
+        ) AS prev_shift_end
+    FROM {{ stage_paired_shifts }} t
+    LEFT JOIN {{ stage_contract_rates }} c
+        ON t.employee_id = c.employee_id
+       AND t.work_date BETWEEN c.valid_from AND c.valid_to
+)
+SELECT
+    record_id,
+    employee_id,
+    work_date,
+    CASE
+        WHEN shift_end IS NULL
+            THEN 'MISSING_CLOCK_OUT'
+        WHEN prev_shift_end IS NOT NULL AND shift_start < prev_shift_end
+            THEN 'OVERLAPPING_SHIFT'
+        WHEN {{ is_duplicate_overtime }}(employee_id, work_date, record_id)
+            THEN 'DUPLICATE_OVERTIME'
+        WHEN ABS(applied_rate_eur - contract_rate_eur) > {{ rate_tolerance_eur }}
+            THEN 'CONTRACT_RATE_MISMATCH'
+        ELSE 'READY_FOR_PAYROLL'
+    END AS audit_flag
+FROM effective_shifts;
